@@ -52,7 +52,7 @@
 #define TCL_RESULT_SIZE    200
 #define MYSQL_SMALL_SIZE  TCL_RESULT_SIZE /* Smaller buffer size. */
 #define MYSQL_NAME_LEN     80    /* Max. database name length. */
-/* #define PREPARED_STATEMENT */
+#define PREPARED_STATEMENT
 
 enum MysqlHandleType {HT_CONNECTION=1,HT_QUERY=2,HT_STATEMENT=3};
 
@@ -489,7 +489,8 @@ static MysqlTclHandle *createHandleFrom(MysqltclState *statePtr,MysqlTclHandle *
 }
 static void closeHandle(MysqlTclHandle *handle)
 {
-  freeResult(handle);
+  if (handle->type != HT_STATEMENT)
+    freeResult(handle);
   if (handle->type==HT_CONNECTION) {
     mysql_close(handle->connection);
   }
@@ -2467,175 +2468,247 @@ static int Mysqltcl_Close(ClientData clientData, Tcl_Interp *interp, int objc, T
  *	    prepared statment handle
  */
 
-static int Mysqltcl_Prepare(ClientData clientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
+static int Mysqltcl_Prepare(ClientData clientData,
+    Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 {
   MysqltclState *statePtr = (MysqltclState *)clientData;
-
-  MysqlTclHandle *handle;
-  MysqlTclHandle *shandle;
+  MysqlTclHandle *handle, *shandle;
   MYSQL_STMT *statement;
-  char *query;
-  int queryLen;
-  int resultColumns;
-  int paramCount;
+  const char *query;
+  Tcl_Size queryLen;
+  Tcl_DString ds;
+  int rc;
 
-  if ((handle = mysql_prologue(interp, objc, objv, 3, 3, CL_CONN,
-			    "handle sql-statement")) == 0)
+  handle = mysql_prologue(interp, objc, objv, 3, 3,
+                          CL_CONN, "handle sql-statement");
+  if (handle == NULL)
     return TCL_ERROR;
+
+  if (handle->type != HT_CONNECTION)
+    return mysql_prim_confl(interp, objc, objv,
+                           "not a connection handle");
 
   statement = mysql_stmt_init(handle->connection);
-  if (statement==NULL) {
-  	return TCL_ERROR;
-  }
-  query = (char *)Tcl_GetByteArrayFromObj(objv[2], &queryLen);
-  if (mysql_stmt_prepare(statement,query,queryLen)) {
+  if (statement == NULL)
+    return mysql_prim_confl(interp, objc, objv,
+                           "cannot allocate statement");
 
-  	mysql_stmt_close(statement);
-    return mysql_server_confl(interp,objc,objv,handle->connection);
+  if (handle->encoding == NULL) {
+    query = (const char *)Tcl_GetByteArrayFromObj(
+        objv[2], &queryLen);
+    rc = mysql_stmt_prepare(statement, query, queryLen);
+  } else {
+    query = Tcl_GetStringFromObj(objv[2], &queryLen);
+    Tcl_UtfToExternalDString(handle->encoding,
+                            query, queryLen, &ds);
+    rc = mysql_stmt_prepare(statement,
+        Tcl_DStringValue(&ds), Tcl_DStringLength(&ds));
+    Tcl_DStringFree(&ds);
   }
-  if ((shandle = createHandleFrom(statePtr,handle,HT_STATEMENT)) == NULL) return TCL_ERROR;
-  shandle->statement=statement;
-  shandle->resultMetadata = mysql_stmt_result_metadata(statement);
-  shandle->paramMetadata = mysql_stmt_param_metadata(statement);
-  /* set result bind memory */
-  resultColumns = mysql_stmt_field_count(statement);
-  if (resultColumns>0) {
-  	shandle->bindResult = (MYSQL_BIND *)Tcl_Alloc(sizeof(MYSQL_BIND)*resultColumns);
-    memset(shandle->bindResult,0,sizeof(MYSQL_BIND)*resultColumns);
+
+  if (rc != 0) {
+    Tcl_SetObjResult(interp,
+        Tcl_NewStringObj(mysql_stmt_error(statement), -1));
+    set_statusArr(interp, MYSQL_STATUS_CODE,
+        Tcl_NewIntObj(mysql_stmt_errno(statement)));
+    set_statusArr(interp, MYSQL_STATUS_MSG,
+        Tcl_GetObjResult(interp));
+    mysql_reassemble(interp, objc, objv);
+    mysql_stmt_close(statement);
+    return TCL_ERROR;
   }
-  paramCount = mysql_stmt_param_count(statement);
-  if (resultColumns>0) {
-  	shandle->bindParam = (MYSQL_BIND *)Tcl_Alloc(sizeof(MYSQL_BIND)*paramCount);
-    memset(shandle->bindParam,0,sizeof(MYSQL_BIND)*paramCount);
-  }
-  Tcl_SetObjResult(interp, Tcl_NewHandleObj(statePtr,shandle));
+
+  shandle = createMysqlHandle(statePtr);
+  shandle->type = HT_STATEMENT;
+  shandle->connection = handle->connection;
+  shandle->encoding = handle->encoding;
+  shandle->statement = statement;
+
+  Tcl_SetObjResult(interp,
+      Tcl_NewHandleObj(statePtr, shandle));
   return TCL_OK;
 }
-static int Mysqltcl_ParamMetaData(ClientData clientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
+
+static int Mysqltcl_PExecute(ClientData clientData,
+    Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
 {
   MysqltclState *statePtr = (MysqltclState *)clientData;
   MysqlTclHandle *handle;
-  MYSQL_RES *res;
-  MYSQL_ROW row;
-  Tcl_Obj *colinfo,*resObj;
-  unsigned long *lengths;
-  int i;
-  int colCount;
-  MYSQL_FIELD* fld;
+  MYSQL_STMT *stmt;
+  MYSQL_BIND *params = NULL;
+  MYSQL_BIND *cols = NULL;
+  Tcl_DString *strings = NULL;
+  Tcl_Obj *results, *rows, *row, *cell;
+  unsigned long nparams, i;
+  unsigned int ncols;
+  char *buffers = NULL;
+  char *value;
+  Tcl_Size len;
+  int rc, status = TCL_ERROR;
 
-  if ((handle = mysql_prologue(interp, objc, objv, 3, 3, CL_CONN,
-			    "statement-handle")) == 0)
+  handle = mysql_prologue(interp, objc, objv, 2, objc,
+                          CL_CONN, "statement-handle ?arguments...?");
+  if (handle == NULL)
     return TCL_ERROR;
-  if(handle->type!=HT_STATEMENT)
-  	return TCL_ERROR;
 
-  resObj = Tcl_GetObjResult(interp);
-  printf("statement %p count %d\n",handle->statement,mysql_stmt_param_count(handle->statement));
-  res = mysql_stmt_result_metadata(handle->statement);
-  printf("res %p\n",res);
-  if(res==NULL)
-  	return TCL_ERROR;
+  if (handle->type != HT_STATEMENT)
+    return mysql_prim_confl(interp, objc, objv,
+                           "not a statement handle");
 
-  mysql_field_seek(res, 0) ;
-  while ((fld = mysql_fetch_field(res)) != NULL) {
-        if ((colinfo = mysql_colinfo(interp,objc,objv,fld, objv[2])) != NULL) {
-            Tcl_ListObjAppendElement(interp, resObj, colinfo);
-        } else {
-            goto conflict;
-	    }
+  stmt = handle->statement;
+  nparams = mysql_stmt_param_count(stmt);
+
+  if (nparams != (unsigned long)(objc - 2))
+    return mysql_prim_confl(interp, objc, objv,
+                           "incorrect parameter count");
+
+  results = Tcl_NewListObj(0, NULL);
+  Tcl_IncrRefCount(results);
+
+  if (nparams) {
+    params = (MYSQL_BIND *)Tcl_Alloc(nparams * sizeof(MYSQL_BIND));
+    strings = (Tcl_DString *)Tcl_Alloc(nparams * sizeof(Tcl_DString));
+    memset(params, 0, nparams * sizeof(MYSQL_BIND));
+
+    for (i = 0; i < nparams; i++) {
+      Tcl_DStringInit(&strings[i]);
+
+      if (objv[i + 2]->typePtr == &mysqlNullType) {
+        params[i].buffer_type = MYSQL_TYPE_NULL;
+        continue;
+      }
+
+      if (handle->encoding == NULL) {
+        value = (char *)Tcl_GetByteArrayFromObj(objv[i + 2], &len);
+        params[i].buffer_type = MYSQL_TYPE_BLOB;
+      } else {
+        value = Tcl_GetStringFromObj(objv[i + 2], &len);
+        Tcl_UtfToExternalDString(handle->encoding,
+                                 value, len, &strings[i]);
+        value = Tcl_DStringValue(&strings[i]);
+        len = Tcl_DStringLength(&strings[i]);
+        params[i].buffer_type = MYSQL_TYPE_STRING;
+      }
+
+      params[i].buffer = value;
+      params[i].buffer_length = (unsigned long)len;
+    }
+
+    if (mysql_stmt_bind_param(stmt, params))
+      goto error;
   }
-  conflict:
 
-  mysql_free_result(res);
-  return TCL_OK;
+  if (mysql_stmt_execute(stmt))
+    goto error;
+
+  do {
+    ncols = mysql_stmt_field_count(stmt);
+
+    if (ncols) {
+      cols = (MYSQL_BIND *)Tcl_Alloc(ncols * sizeof(MYSQL_BIND));
+      buffers = Tcl_Alloc(ncols);
+      memset(cols, 0, ncols * sizeof(MYSQL_BIND));
+
+      for (i = 0; i < ncols; i++) {
+        cols[i].buffer_type = MYSQL_TYPE_STRING;
+        cols[i].buffer = &buffers[i];
+        cols[i].buffer_length = 1;
+        cols[i].length = &cols[i].length_value;
+        cols[i].is_null = &cols[i].is_null_value;
+      }
+
+      if (mysql_stmt_bind_result(stmt, cols))
+        goto error;
+
+      rows = Tcl_NewListObj(0, NULL);
+      Tcl_ListObjAppendElement(interp, results, rows);
+
+      while ((rc = mysql_stmt_fetch(stmt)) == 0 ||
+             rc == MYSQL_DATA_TRUNCATED) {
+        row = Tcl_NewListObj(0, NULL);
+        Tcl_ListObjAppendElement(interp, rows, row);
+
+        for (i = 0; i < ncols; i++) {
+          if (*cols[i].is_null) {
+            cell = Mysqltcl_NewNullObj(statePtr);
+          } else {
+            unsigned long length = *cols[i].length;
+            char *data = &buffers[i];
+
+            if (length > 1) {
+              MYSQL_BIND column;
+              memset(&column, 0, sizeof(column));
+              data = Tcl_Alloc(length);
+              column.buffer_type = MYSQL_TYPE_STRING;
+              column.buffer = data;
+              column.buffer_length = length;
+
+              if (mysql_stmt_fetch_column(stmt, &column, i, 0)) {
+                Tcl_Free(data);
+                goto error;
+              }
+            }
+
+            cell = getRowCellAsObject(statePtr, handle,
+                                      &data, length);
+
+            if (length > 1)
+              Tcl_Free(data);
+          }
+
+          Tcl_ListObjAppendElement(interp, row, cell);
+        }
+      }
+
+      if (rc != MYSQL_NO_DATA)
+        goto error;
+
+      mysql_stmt_free_result(stmt);
+      Tcl_Free((char *)cols);
+      Tcl_Free(buffers);
+      cols = NULL;
+      buffers = NULL;
+    }
+
+    rc = mysql_stmt_next_result(stmt);
+  } while (rc == 0);
+
+  if (rc > 0)
+    goto error;
+
+  Tcl_SetObjResult(interp, results);
+  status = TCL_OK;
+  goto cleanup;
+
+error:
+  Tcl_SetObjResult(interp,
+                   Tcl_NewStringObj(mysql_stmt_error(stmt), -1));
+  set_statusArr(interp, MYSQL_STATUS_CODE,
+                Tcl_NewIntObj(mysql_stmt_errno(stmt)));
+  set_statusArr(interp, MYSQL_STATUS_MSG,
+                Tcl_GetObjResult(interp));
+  mysql_reassemble(interp, objc, objv);
+
+  /* Reset only on failure, never on normal execution. */
+  mysql_stmt_reset(stmt);
+
+cleanup:
+  if (cols)
+    Tcl_Free((char *)cols);
+  if (buffers)
+    Tcl_Free(buffers);
+  if (strings) {
+    for (i = 0; i < nparams; i++)
+      Tcl_DStringFree(&strings[i]);
+    Tcl_Free((char *)strings);
+  }
+  if (params)
+    Tcl_Free((char *)params);
+
+  Tcl_DecrRefCount(results);
+  return status;
 }
-/*----------------------------------------------------------------------
- *
- * Mysqltcl_PSelect --
- *    Implements the mysql::pselect command:
- *    usage: mysql::pselect $statement_handle ?arguments...?
- *
- *    results:
- *	    number of returned rows
- */
 
-static int Mysqltcl_PSelect(ClientData clientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
-{
-  MysqltclState *statePtr = (MysqltclState *)clientData;
-  MysqlTclHandle *handle;
-
-  if ((handle = mysql_prologue(interp, objc, objv, 3, 3, CL_CONN,
-			    "handle sql-statement")) == 0)
-    return TCL_ERROR;
-  if (handle->type!=HT_STATEMENT) {
-  	return TCL_ERROR;
-  }
-  mysql_stmt_reset(handle->statement);
-  if (mysql_stmt_execute(handle->statement)) {
-  	return mysql_server_confl(interp,objc,objv,handle->connection);
-  }
-  mysql_stmt_bind_result(handle->statement, handle->bindResult);
-  mysql_stmt_store_result(handle->statement);
-  return TCL_OK;
-}
-/*----------------------------------------------------------------------
- *
- * Mysqltcl_PFetch --
- *    Implements the mysql::pfetch command:
- *    usage: mysql::pfetch $statement_handle
- *
- *    results:
- *	    number of returned rows
- */
-
-static int Mysqltcl_PFetch(ClientData clientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
-{
-  MysqltclState *statePtr = (MysqltclState *)clientData;
-  MysqlTclHandle *handle;
-
-  if ((handle = mysql_prologue(interp, objc, objv, 2, 2, CL_CONN,
-			    "prep-stat-handle")) == 0)
-    return TCL_ERROR;
-  if (handle->type!=HT_STATEMENT) {
-  	return TCL_ERROR;
-  }
-  
-  return TCL_OK;
-}
-/*----------------------------------------------------------------------
- *
- * Mysqltcl_PExecute --
- *    Implements the mysql::pexecute command:
- *    usage: mysql::pexecute statement-handle ?arguments...?
- *
- *    results:
- *	    number of effected rows
- */
-
-static int Mysqltcl_PExecute(ClientData clientData, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[])
-{
-  MysqltclState *statePtr = (MysqltclState *)clientData;
-  MysqlTclHandle *handle;
-
-  if ((handle = mysql_prologue(interp, objc, objv, 3, 3, CL_CONN,
-			    "handle sql-statement")) == 0)
-    return TCL_ERROR;
-  if (handle->type!=HT_STATEMENT) {
-  	return TCL_ERROR;
-  }
-  mysql_stmt_reset(handle->statement);
-
-  if (mysql_stmt_param_count(handle->statement)!=0) {
-	  Tcl_SetStringObj(Tcl_GetObjResult(interp),"works only for 0 params",-1);
-	  return TCL_ERROR;
-  }
-  if (mysql_stmt_execute(handle->statement))
-  {
-	Tcl_SetStringObj(Tcl_GetObjResult(interp),mysql_stmt_error(handle->statement),-1);
-  	return TCL_ERROR;
-  }
-  return TCL_OK;
-}
 #endif
 
 /*
@@ -2733,9 +2806,6 @@ int Mysqltcl_Init(interp)
 
 #ifdef PREPARED_STATEMENT
    Tcl_CreateObjCommand(interp,"::mysql::prepare", Mysqltcl_Prepare,(ClientData)statePtr, NULL);
-   // Tcl_CreateObjCommand(interp,"::mysql::parammetadata", Mysqltcl_ParamMetaData,(ClientData)statePtr, NULL);
-   Tcl_CreateObjCommand(interp,"::mysql::pselect", Mysqltcl_PSelect,(ClientData)statePtr, NULL);
-   Tcl_CreateObjCommand(interp,"::mysql::pselect", Mysqltcl_PFetch,(ClientData)statePtr, NULL);
    Tcl_CreateObjCommand(interp,"::mysql::pexecute", Mysqltcl_PExecute,(ClientData)statePtr, NULL);
 #endif
    
