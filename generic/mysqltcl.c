@@ -36,7 +36,7 @@
 #ifdef _WINDOWS
    #include <windows.h>
    #define PACKAGE "mysqltcl"
-   #define PACKAGE_VERSION "3.052.1"
+   #define PACKAGE_VERSION "3.052.2"
    #define uint unsigned int
 #endif
 

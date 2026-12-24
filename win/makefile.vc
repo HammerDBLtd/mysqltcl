@@ -1,6 +1,6 @@
 # Makefile.vc
 
-MYSQLTCL_VERSION = 3.052.1
+MYSQLTCL_VERSION = 3.052.2
 DLL_VERSION = 3052.1
 
 PROJECT = mysqltcl$(DLL_VERSION)
@@ -18,7 +18,7 @@ CP      = copy
 RM      = del
 
 PACKAGE_NAME	= mysqltcl
-PACKAGE_VERSION	= 3.052.1
+PACKAGE_VERSION	= 3.052.2
 DLL = libmysqltcl.dll
 
 lflags = /NOLOGO /MACHINE:$(MACHINE) /LIBPATH:"$(TCL_LIBRARY)"
